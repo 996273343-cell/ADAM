@@ -25,10 +25,17 @@ The project is intended for iOS researchers and developers. The repository conta
 | | Current status |
 | --- | --- |
 | Research target | iOS 27 on A19 |
-| Device testing | No published compatibility matrix by model and iOS build |
+| Device testing | Partial chain verified on iPhone Air (`iPhone18,4`), iOS 27.0 (`24A437`); no full-jailbreak compatibility matrix yet |
 | Releases | Source code only. No packaged release is available on GitHub. |
 
 A research target alone does not establish a working jailbreak on a particular device. Experimental system software can cause instability or data loss. Keep it off your everyday phone.
+
+## Research progress
+
+- **[A19 / iOS 27.0 research progress (full write-up)](docs/PROGRESS_A19_IOS27.md)** · [简体中文](docs/PROGRESS_A19_IOS27.zh-CN.md)
+  - Verified on physical iPhone Air (`24A437`) without an SPTM bypass: Terminus KRW port, sandbox file-extension escape, and RemoteCall into `dtdeviceinfod` (an unsandboxed `uid=0` daemon).
+  - Borrowed-root execution of **Apple platform binaries** via `posix_spawn` works (verified with `/sbin/mount` writing `uid=0` files), with clean target-thread restoration.
+  - Custom third-party binaries and dylibs are still blocked by AMFI (`EPERM`). No working rootless bootstrap or Sileo yet.
 
 ## Credits and license
 

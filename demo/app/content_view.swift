@@ -55,6 +55,7 @@ struct ContentView: View {
             if CommandLine.arguments.contains("--jb-probe") ||
                 CommandLine.arguments.contains("--jb-root-probe") ||
                 CommandLine.arguments.contains("--jb-census") ||
+                CommandLine.arguments.contains("--jb-ent-scan") ||
                 CommandLine.arguments.contains("--jb-cred-swap") ||
                 CommandLine.arguments.contains("--jb-label-probe") ||
                 CommandLine.arguments.contains("--jb-label-apply") ||

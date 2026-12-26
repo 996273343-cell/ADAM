@@ -25,10 +25,17 @@
 | 项目 | 当前状态 |
 | --- | --- |
 | 研究目标 | A19 芯片、iOS 27 |
-| 真机验证 | 暂无按机型和系统构建版本列出的完整实测兼容表 |
+| 真机验证 | 已在 iPhone Air（`iPhone18,4`）、iOS 27.0（`24A437`）验证部分链路；完整越狱兼容表暂无 |
 | 版本发布 | 目前提供源码，GitHub 暂无可供安装的发布包 |
 
 研究目标不代表某台设备已能完成越狱。实验性系统软件可能导致设备不稳定或数据丢失，请勿在日常主力机上使用。
+
+## 研究进展
+
+- **[A19 / iOS 27.0 研究进展（完整文档）](docs/PROGRESS_A19_IOS27.zh-CN.md)** · [English](docs/PROGRESS_A19_IOS27.md)
+  - 在真机 iPhone Air（`24A437`）、无 SPTM bypass 条件下打通：Terminus KRW 移植、沙盒文件扩展逃逸，以及对无沙盒 `uid=0` 守护进程 `dtdeviceinfod` 的 RemoteCall 劫持与线程恢复。
+  - 借权 `posix_spawn` **Apple 平台二进制**已实测成功（`/sbin/mount` 以 `uid=0` 写出文件）。
+  - 自签第三方二进制和 dylib 仍被 AMFI 拦截（`EPERM`），尚未实现可用的 rootless bootstrap 与 Sileo。
 
 ## 致谢与许可
 

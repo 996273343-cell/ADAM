@@ -858,6 +858,243 @@ static void RunCensusProbe(void)
 }
 
 
+
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
+#include <arpa/inet.h>
+static int gEntFiles=0, gEntOpenOk=0, gEntMacho=0, gEntCS=0;
+static void ScanEntitlementsInFile(NSString *path, int depth, NSMutableString *out)
+{
+    (void)depth;
+    gEntFiles++;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) return;
+    gEntOpenOk++;
+    uint8_t hdr[0x8000];
+    ssize_t hn = pread(fd, hdr, sizeof hdr, 0);
+    if (hn < 32) { close(fd); return; }
+    const uint8_t *p = hdr;
+    uint32_t magic = *(const uint32_t *)p;
+    if (magic == 0xcafebabe || magic == 0xbebafeca) {
+        const struct fat_header *fh = (const struct fat_header *)p;
+        uint32_t nfat = ntohl(fh->nfat_arch);
+        uint64_t sliceOff = 0;
+        for (uint32_t i = 0; i < nfat && i < 16 && 8 + (i+1)*20 <= hn; ++i) {
+            const uint8_t *fa = p + 8 + i*20;
+            uint32_t cpu = ntohl(*(const uint32_t *)fa);
+            uint32_t off = ntohl(*(const uint32_t *)(fa+8));
+            if (cpu == 0x0100000c) { sliceOff = off; break; }
+        }
+        if (!sliceOff || sliceOff + sizeof hdr > 64*1024*1024ULL) { close(fd); return; }
+        uint8_t *sub = malloc(sizeof hdr);
+        ssize_t n2 = pread(fd, sub, sizeof hdr, (off_t)sliceOff);
+        memcpy(hdr, sub, n2 > 0 ? (size_t)n2 : 0); free(sub);
+        if (n2 < 32 || *(const uint32_t *)hdr != 0xfeedfacf) { close(fd); return; }
+        magic = 0xfeedfacf;
+    }
+    if (magic != 0xfeedfacf) { close(fd); return; }
+    gEntMacho++;
+    uint32_t ncmds = *(const uint32_t *)(hdr + 16);
+    size_t lcOff = 32;
+    uint64_t csOff = 0, csSize = 0;
+    for (uint32_t i = 0; i < ncmds && i < 256 && lcOff + 8 <= (size_t)hn; ++i) {
+        uint32_t cmd = *(const uint32_t *)(hdr + lcOff);
+        uint32_t cmdsize = *(const uint32_t *)(hdr + lcOff + 4);
+        if (cmdsize < 8 || lcOff + cmdsize > (size_t)hn) break;
+        if (cmd == LC_CODE_SIGNATURE) {
+            csOff = *(const uint32_t *)(hdr + lcOff + 8);
+            csSize = *(const uint32_t *)(hdr + lcOff + 12);
+        }
+        lcOff += cmdsize;
+    }
+    if (!csOff || csSize < 12 || csSize > 4*1024*1024) { close(fd); return; }
+    uint8_t *cs = malloc(csSize);
+    ssize_t rn = pread(fd, cs, csSize, (off_t)csOff);
+    close(fd);
+    if (rn < 12) { free(cs); return; }
+    if (ntohl(*(const uint32_t *)cs) != 0xfade0cc0) { free(cs); return; }
+    gEntCS++;
+    uint32_t count = ntohl(*(const uint32_t *)(cs + 8));
+    if (count > 128) { free(cs); return; }
+    static const char *ckeys[] = {
+        "get-task-allow", "allow-jit", "allow-unsigned-executable-memory",
+        "disable-library-validation", "task_for_pid-allow",
+        "com.apple.system-task-ports", "platform-application",
+        "can-load-trust-cache", "can-execute-cdhash", "private.cs.",
+        "launch-types", "platform-identifier", "application-identifier", NULL
+    };
+    NSMutableString *found = [NSMutableString string];
+    for (uint32_t i = 0; i < count && (uint64_t)(12 + i * 8 + 8) <= (uint64_t)csSize; ++i) {
+        const uint8_t *idx = cs + 12 + i * 8;
+        uint32_t type = ntohl(*(const uint32_t *)idx);
+        uint32_t off = ntohl(*(const uint32_t *)(idx + 4));
+        if ((type == 0 || type == 7) && (uint64_t)off + 8 <= (uint64_t)csSize) {
+            const uint8_t *b = cs + off;
+            uint32_t len = ntohl(*(const uint32_t *)(b + 4));
+            if (len >= 8 && (uint64_t)off + (uint64_t)len <= (uint64_t)csSize && len < 1024*1024) {
+                const uint8_t *payload = b + 8;
+                size_t plen = len - 8;
+                for (int k = 0; ckeys[k]; ++k) {
+                    size_t kl = strlen(ckeys[k]);
+                    const uint8_t *hit = memmem(payload, plen, ckeys[k], kl);
+                    if (hit) {
+                        // append key and up to 6 bytes after it
+                        char hexbuf[16] = {0};
+                        size_t avail = (size_t)(payload + plen - hit);
+                        size_t nh = avail > kl + 6 ? 6 : (avail > kl ? avail - kl : 0);
+                        for (size_t z = 0; z < nh; ++z) snprintf(hexbuf + z*2, 3, "%02x", hit[kl+z]);
+                        [found appendFormat:@"%s[%s] ", ckeys[k], hexbuf];
+                    }
+                }
+            }
+        }
+    }
+    free(cs);
+    if (!found.length) return;
+    [out appendFormat:@"%@ => %@\n", path, found];
+}
+
+static void ScanDirRecursive(NSString *dir, int depth, NSMutableString *out)
+{
+    if (depth > 3) return;
+    NSArray<NSString *> *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    if (items.count > 3000) return;
+    for (NSString *name in items) {
+        NSString *p = [dir stringByAppendingPathComponent:name];
+        struct stat st;
+        if (lstat(p.fileSystemRepresentation, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth >= 2 && ([name hasSuffix:@".framework"] || [name hasSuffix:@".mlmodelc"])) continue;
+            ScanDirRecursive(p, depth + 1, out);
+        } else if (S_ISREG(st.st_mode) && (st.st_mode & 0111)) {
+            ScanEntitlementsInFile(p, depth, out);
+        }
+    }
+}
+
+static void RunEntScan(void)
+{
+    @autoreleasepool {
+        EnsureSandboxTokens();
+        int tfd = open("/sbin/mount", O_RDONLY);
+        uint32_t mg = 0; ssize_t pr = tfd >= 0 ? pread(tfd, &mg, 4, 0) : -1;
+        PLog(@"diag open /sbin/mount fd=%d pread=%zd magic=%#x errno=%d", tfd, pr, mg, errno);
+        if (tfd >= 0) close(tfd);
+        PLog(@"== ENT SCAN START tokensAccessible=%d", SandboxAccessible());
+        // Dump last Demo crash report stack for diagnosis.
+        NSString *crDir = @"/private/var/mobile/Library/Logs/CrashReporter";
+        NSArray<NSString *> *crItems = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:crDir error:nil];
+        NSString *best = nil; NSDate *bestDate = nil;
+        for (NSString *n in crItems) {
+            if ([n hasPrefix:@"Demo-"] && [n hasSuffix:@".ips"]) {
+                NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:[crDir stringByAppendingPathComponent:n] error:nil];
+                NSDate *md = at[NSFileModificationDate];
+                if (!bestDate || [md compare:bestDate] == NSOrderedDescending) { best = [crDir stringByAppendingPathComponent:n]; bestDate = md; }
+            }
+        }
+        if (best) {
+            NSString *txt = [NSString stringWithContentsOfFile:best encoding:NSUTF8StringEncoding error:nil];
+            NSArray<NSString *> *ls = [txt componentsSeparatedByString:@"\n"];
+            if (ls.count > 1) {
+                NSString *joined = [[ls subarrayWithRange:NSMakeRange(1, ls.count - 1)] componentsJoinedByString:@"\n"];
+                NSData *jd = [joined dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
+                PLog(@"CRASH FILE %@ term=%@", [best lastPathComponent], [j objectForKey:@"termination"]);
+                NSArray *th = [j objectForKey:@"threads"]; NSArray *imgs = [j objectForKey:@"usedImages"];
+                NSUInteger ft = [[j objectForKey:@"faultingThread"] unsignedIntegerValue];
+                if (ft < [th count]) {
+                    NSArray *fr = [[th objectAtIndex:ft] objectForKey:@"frames"];
+                    for (NSDictionary *f in fr) {
+                        NSUInteger ii = [[f objectForKey:@"imageIndex"] unsignedIntegerValue];
+                        NSString *iname = ii < [imgs count] ? [[imgs objectAtIndex:ii] objectForKey:@"name"] : @"?";
+                        id sym = [f objectForKey:@"symbol"] ?: @"";
+                        PLog(@"  FRAME %@ + %@ sym=%@", iname, [f objectForKey:@"imageOffset"], sym);
+                    }
+                }
+            }
+        }
+        NSMutableString *out = [NSMutableString string];
+        ScanDirRecursive(@"/sbin", 0, out);
+        ScanDirRecursive(@"/bin", 0, out);
+        ScanDirRecursive(@"/usr/sbin", 0, out);
+        ScanDirRecursive(@"/usr/bin", 0, out);
+        ScanDirRecursive(@"/usr/libexec", 0, out);
+        ScanDirRecursive(@"/System/Developer", 0, out);
+        [out writeToFile:DocumentsPath(@"ent_scan.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        // Also print concise summary lines (only paths, found list already printed to file)
+        NSArray<NSString *> *lines = [out componentsSeparatedByString:@"\n"];
+        for (NSString *l in lines) {
+            if ([l containsString:@"allow-jit"] || [l containsString:@"disable-library-validation"] ||
+                [l containsString:@"allow-unsigned"] || [l containsString:@"can-load-trust-cache"] ||
+                [l containsString:@"task_for_pid-allow"] || [l containsString:@"system-task-ports"] ||
+                [l containsString:@"/System/Developer/"]) {
+                PLog(@"ENTHIT %@", l);
+            }
+        }
+        int total = 0;
+        for (NSString *l in lines) if ([l containsString:@"get-task-allow"]) total++;
+        PLog(@"== ENT SCAN DONE files=%d openOk=%d macho=%d cs=%d fileLen=%lu", gEntFiles, gEntOpenOk, gEntMacho, gEntCS, (unsigned long)out.length);
+        SaveStatus([NSString stringWithFormat:@"DONE entscan gta=%d", total]);
+    }
+}
+
+
+static void ScanKernelAmfiLogs(void)
+{
+    KRWInfo info = krw_info();
+    if (!info.kernelSlide) return;
+    uint64_t dataBase = UINT64_C(0xfffffe000b718000) + info.kernelSlide;
+    size_t total = 0x30c000;
+    size_t chunk = 0x8000;
+    uint8_t *buf = malloc(chunk + 256);
+    if (!buf) return;
+    NSMutableString *found = [NSMutableString string];
+    int hits = 0;
+    BOOL sess = krw_kread_bulk_session_begin() == KRWStatusOK;
+    for (size_t off = 0; off < total; off += chunk) {
+        memset(buf, 0, chunk + 256);
+        int st = krw_kreadbuf(dataBase + off, buf, chunk);
+        if (st != KRWStatusOK) continue;
+        // scan for "AMFI:" or "jbtool-gta" or "signature validation"
+        for (size_t i = 0; i + 5 < chunk; ++i) {
+            if (memcmp(buf + i, "AMFI:", 5) == 0) {
+                // extend left back up to 64 bytes to include leading quote if any (keep simple)
+                size_t end = i;
+                while (end < chunk && buf[end] != 0 && end - i < 240) end++;
+                if (end < chunk && end - i > 8) {
+                    NSString *s = [[NSString alloc] initWithBytes:buf + i length:end - i encoding:NSUTF8StringEncoding];
+                    if (s && ![found containsString:s]) {
+                        [found appendFormat:@"%@\n", s];
+                        hits++;
+                    }
+                }
+                i = end;
+            }
+        }
+    }
+    if (sess) krw_kread_bulk_session_end();
+    free(buf);
+    PLog(@"KLOG scan done amfiHits=%d (slid base=0x%llx)", hits, dataBase);
+    // Print lines mentioning interesting keywords (last 80 or filtered)
+    NSArray<NSString *> *lines = [found componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *interesting = [NSMutableArray array];
+    for (NSString *l in lines) {
+        if ([l containsString:@"jbtool"] || [l containsString:@"CT policy"] ||
+            [l containsString:@"signature"] || [l containsString:@"Launch"] ||
+            [l containsString:@"profile"] || [l containsString:@"policy"] ||
+            [l containsString:@"validation"] || [l containsString:@"developer"] ||
+            [l containsString:@"invalid"] || [l containsString:@"constraint"]) {
+            [interesting addObject:l];
+        }
+    }
+    NSUInteger start = interesting.count > 70 ? interesting.count - 70 : 0;
+    for (NSUInteger i = start; i < interesting.count; ++i) {
+        PLog(@"AMFILOG %@", interesting[i]);
+    }
+    [found writeToFile:DocumentsPath(@"amfi_klog.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 static void CheckRootOpsResult(void)
 {
     NSArray<NSString *> *fixed = @[@"/private/var/jb",
@@ -923,7 +1160,18 @@ static void RunRemoteProbe(void)
         [dyData writeToFile:dstDy atomically:YES];
         chmod(dstDy.fileSystemRepresentation, 0755);
         PLog(@"prestage libjbtool.dylib len=%llu", (unsigned long long)dyData.length);
+        NSString *srcGta = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"jbtool-gta"];
+        NSString *dstGta = [@"/private/var/jb" stringByAppendingPathComponent:@"jbtool-gta"];
+        NSData *gtaData = [NSData dataWithContentsOfFile:srcGta];
+        [gtaData writeToFile:dstGta atomically:YES];
+        chmod(dstGta.fileSystemRepresentation, 0755);
+        PLog(@"prestage jbtool-gta len=%llu", (unsigned long long)gtaData.length);
 
+        if (!EnsureKRW()) {
+            SaveStatus(@"FAIL remote probe krw");
+            return;
+        }
         RCDuoWorkerIOPrepareLocalToken();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             RCDuoWorkerIOServer();
@@ -950,6 +1198,7 @@ static void RunRemoteProbe(void)
             RCDuoWorkerIOClose(&io);
         }
         CheckRootOpsResult();
+        ScanKernelAmfiLogs();
         PLog(@"krw_deinit=%d", krw_deinit());
         SaveStatus(passed ? @"DONE remote probe PASS" : @"FAIL remote probe");
     }
@@ -1168,6 +1417,8 @@ void JBProbeRun(void)
             RunRootProbe();
         } else if ([NSProcessInfo.processInfo.arguments containsObject:@"--jb-exec-probe"]) {
             RunExecProbe();
+        } else if ([NSProcessInfo.processInfo.arguments containsObject:@"--jb-ent-scan"]) {
+            RunEntScan();
         } else if ([NSProcessInfo.processInfo.arguments containsObject:@"--jb-census"]) {
             RunCensusProbe();
         } else if ([NSProcessInfo.processInfo.arguments containsObject:@"--jb-remote-probe"]) {

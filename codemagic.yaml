@@ -13,121 +13,58 @@ workflows:
         ARCH: arm64e
 
     scripts:
-      - name: Show environment
+      - name: Show Xcode
         script: |
-          set -e
-          echo "===== Codemagic ADAM Build ====="
-          echo "PWD: $(pwd)"
-          echo "PROJ: $PROJ"
-          echo "SCHEME: $SCHEME"
-          echo "CONFIGURATION: $CONFIGURATION"
-          echo "SDK: $SDK"
-          echo "ARCH: $ARCH"
-          echo
-          echo "===== Xcode version ====="
           xcodebuild -version
-          echo
-          echo "===== Xcode path ====="
-          xcode-select -p || true
-          echo
-          echo "===== Available SDKs ====="
-          xcodebuild -showsdks || true
+          echo "PROJ=$PROJ SCHEME=$SCHEME"
 
-      - name: Inspect repository
+      - name: Inspect project
         script: |
-          set -e
-          echo "===== Repository root files ====="
           ls -la
-          echo
-          echo "===== Xcode projects / workspaces ====="
-          ls -la *.xcodeproj *.xcworkspace 2>/dev/null || true
-          echo
-          echo "===== Project schemes ====="
           xcodebuild -list -project "$PROJ" 2>&1 || true
-          echo
-          echo "===== Search generated schemes ====="
-          find . -maxdepth 5 -type f -name '*.xcscheme' 2>/dev/null || true
-          echo
-          echo "===== Git information ====="
-          git rev-parse --abbrev-ref HEAD || true
-          git log -1 --oneline || true
 
-      - name: Prepare build directories
+      - name: Archive (unsigned)
         script: |
           set -e
-          mkdir -p build/logs
-          mkdir -p build/debug
-          echo "Build directories created:"
-          ls -la build
-
-      - name: Build unsigned app
-        script: |
-          set -e
-          echo "===== Start unsigned xcodebuild ====="
-          echo "Using project: $PROJ"
-          echo "Using scheme: $SCHEME"
-
+          rm -rf build/Terminus.xcarchive build/Payload build/ipa
           xcodebuild \
             -project "$PROJ" \
             -scheme "$SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk "$SDK" \
             -arch "$ARCH" \
-            SYMROOT="$(pwd)/build" \
-            OBJROOT="$(pwd)/build/Intermediates" \
+            -archivePath "$(pwd)/build/Terminus.xcarchive" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            build 2>&1 | tee build/logs/xcodebuild.log
+            archive 2>&1 | tee build-archive.log
 
-          echo
-          echo "===== xcodebuild finished ====="
-
-      - name: List build output
+      - name: Make unsigned IPA
         script: |
           set -e
-          echo "===== Contents of build directory ====="
-          ls -R build || true
-          echo
-          echo "===== Search for .app products ====="
-          find build -type d -name '*.app' 2>/dev/null || true
-          echo
-          echo "===== Search for executable ====="
-          find build -type f -perm +111 2>/dev/null | head -n 100 || true
+          APP_PATH="build/Terminus.xcarchive/Products/Applications/$SCHEME.app"
+          echo "Looking for app at: $APP_PATH"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "❌ 没找到 .app，实际 Products/Applications 内容："
+            ls -la build/Terminus.xcarchive/Products/Applications/ || true
+            exit 1
+          fi
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          mkdir -p build/ipa
+          cd build/Payload
+          zip -r -q "../ipa/${SCHEME}.ipa" .
+          cd ../..
+          echo "✅ IPA created:"
+          ls -la build/ipa/
 
-          {
-            echo "Build date: $(date)"
-            echo "Project: $PROJ"
-            echo "Scheme: $SCHEME"
-            echo
-            echo "App paths:"
-            find build -type d -name '*.app' 2>/dev/null || true
-          } > build/debug/build-summary.txt
-
-      - name: Package build information
+      - name: List output
         script: |
-          set -e
-          echo "===== Copy useful logs into debug package ====="
-
-          cp build/logs/xcodebuild.log build/debug/xcodebuild.log || true
-          cp build/debug/build-summary.txt build/debug/summary.txt || true
-
-          {
-            echo "Repository:"
-            ls -la
-            echo
-            echo "Build tree:"
-            ls -R build || true
-          } > build/debug/repository-and-build-tree.txt
-
-          echo "Debug files:"
-          ls -la build/debug || true
+          echo "== ipa =="; ls -R build/ipa || true
 
     artifacts:
-      - build/**/Release-iphoneos/*.app
-      - build/**/*.app
-      - build/debug/*
-      - build/logs/*
+      - build/ipa/*.ipa
+      - build-archive.log
 
     publishing:
       email:

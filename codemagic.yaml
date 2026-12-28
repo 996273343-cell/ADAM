@@ -3,40 +3,132 @@ workflows:
     name: ADAM Build
     max_build_duration: 60
     instance_type: mac_mini_m2
+
     environment:
       vars:
-        SCHEME: Terminus        # ADAM 仓库沿用的 scheme，若不对下面会给自动探测兜底
         PROJ: Terminus.xcodeproj
+        SCHEME: Terminus
+        CONFIGURATION: Release
+        SDK: iphoneos
         ARCH: arm64e
+
     scripts:
-      - name: Show Xcode
-        script: xcodebuild -version
-      - name: Inspect repo (debug 66)
-        script: |
-          echo "== root files =="
-          ls -la
-          echo "== xcodeproj/xcworkspace =="
-          ls -la *.xcodeproj *.xcworkspace 2>/dev/null || echo "no proj file"
-          echo "== xcodebuild -list =="
-          xcodebuild -list -project "$PROJ" 2>&1 || true
-      - name: Build (unsigned)
+      - name: Show environment
         script: |
           set -e
-          echo "PROJ=$PROJ SCHEME=$SCHEME ARCH=$ARCH"
+          echo "===== Codemagic ADAM Build ====="
+          echo "PWD: $(pwd)"
+          echo "PROJ: $PROJ"
+          echo "SCHEME: $SCHEME"
+          echo "CONFIGURATION: $CONFIGURATION"
+          echo "SDK: $SDK"
+          echo "ARCH: $ARCH"
+          echo
+          echo "===== Xcode version ====="
+          xcodebuild -version
+          echo
+          echo "===== Xcode path ====="
+          xcode-select -p || true
+          echo
+          echo "===== Available SDKs ====="
+          xcodebuild -showsdks || true
+
+      - name: Inspect repository
+        script: |
+          set -e
+          echo "===== Repository root files ====="
+          ls -la
+          echo
+          echo "===== Xcode projects / workspaces ====="
+          ls -la *.xcodeproj *.xcworkspace 2>/dev/null || true
+          echo
+          echo "===== Project schemes ====="
+          xcodebuild -list -project "$PROJ" 2>&1 || true
+          echo
+          echo "===== Search generated schemes ====="
+          find . -maxdepth 5 -type f -name '*.xcscheme' 2>/dev/null || true
+          echo
+          echo "===== Git information ====="
+          git rev-parse --abbrev-ref HEAD || true
+          git log -1 --oneline || true
+
+      - name: Prepare build directories
+        script: |
+          set -e
+          mkdir -p build/logs
+          mkdir -p build/debug
+          echo "Build directories created:"
+          ls -la build
+
+      - name: Build unsigned app
+        script: |
+          set -e
+          echo "===== Start unsigned xcodebuild ====="
+          echo "Using project: $PROJ"
+          echo "Using scheme: $SCHEME"
+
           xcodebuild \
             -project "$PROJ" \
             -scheme "$SCHEME" \
-            -configuration Release \
+            -configuration "$CONFIGURATION" \
+            -sdk "$SDK" \
             -arch "$ARCH" \
-            -sdk iphoneos \
+            SYMROOT="$(pwd)/build" \
+            OBJROOT="$(pwd)/build/Intermediates" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee build/logs/xcodebuild.log
+
+          echo
+          echo "===== xcodebuild finished ====="
+
       - name: List build output
-        script: ls -R build || true
+        script: |
+          set -e
+          echo "===== Contents of build directory ====="
+          ls -R build || true
+          echo
+          echo "===== Search for .app products ====="
+          find build -type d -name '*.app' 2>/dev/null || true
+          echo
+          echo "===== Search for executable ====="
+          find build -type f -perm +111 2>/dev/null | head -n 100 || true
+
+          {
+            echo "Build date: $(date)"
+            echo "Project: $PROJ"
+            echo "Scheme: $SCHEME"
+            echo
+            echo "App paths:"
+            find build -type d -name '*.app' 2>/dev/null || true
+          } > build/debug/build-summary.txt
+
+      - name: Package build information
+        script: |
+          set -e
+          echo "===== Copy useful logs into debug package ====="
+
+          cp build/logs/xcodebuild.log build/debug/xcodebuild.log || true
+          cp build/debug/build-summary.txt build/debug/summary.txt || true
+
+          {
+            echo "Repository:"
+            ls -la
+            echo
+            echo "Build tree:"
+            ls -R build || true
+          } > build/debug/repository-and-build-tree.txt
+
+          echo "Debug files:"
+          ls -la build/debug || true
+
     artifacts:
       - build/**/Release-iphoneos/*.app
+      - build/**/*.app
+      - build/debug/*
+      - build/logs/*
+
     publishing:
       email:
         recipients:

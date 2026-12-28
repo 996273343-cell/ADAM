@@ -5,16 +5,26 @@ workflows:
     instance_type: mac_mini_m2
     environment:
       vars:
-        SCHEME: ADAM
+        SCHEME: Terminus        # ADAM 仓库沿用的 scheme，若不对下面会给自动探测兜底
+        PROJ: Terminus.xcodeproj
         ARCH: arm64e
     scripts:
       - name: Show Xcode
         script: xcodebuild -version
+      - name: Inspect repo (debug 66)
+        script: |
+          echo "== root files =="
+          ls -la
+          echo "== xcodeproj/xcworkspace =="
+          ls -la *.xcodeproj *.xcworkspace 2>/dev/null || echo "no proj file"
+          echo "== xcodebuild -list =="
+          xcodebuild -list -project "$PROJ" 2>&1 || true
       - name: Build (unsigned)
         script: |
           set -e
+          echo "PROJ=$PROJ SCHEME=$SCHEME ARCH=$ARCH"
           xcodebuild \
-            -project ADAM.xcodeproj \
+            -project "$PROJ" \
             -scheme "$SCHEME" \
             -configuration Release \
             -arch "$ARCH" \
@@ -24,8 +34,7 @@ workflows:
             CODE_SIGNING_ALLOWED=NO \
             build
       - name: List build output
-        script: |
-          ls -R build || true
+        script: ls -R build || true
     artifacts:
       - build/**/Release-iphoneos/*.app
     publishing:
